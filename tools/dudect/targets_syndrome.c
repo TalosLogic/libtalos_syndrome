@@ -381,7 +381,8 @@ argus_tail_run(const void *state)
     const tail_state_t *st = (const tail_state_t *)state;
     uint8_t out[SYNDROME_ARGUS_KEY_BYTES];
 
-    (void)argus_tail(out, SYNDROME_ARGUS_KEY_BYTES, st->dem, st->eb, st->vmask);
+    (void)argus_tail(out, SYNDROME_ARGUS_KEY_BYTES, st->dem, st->eb, st->vmask,
+                     (uint8_t)ARGUS_DS_PRIM_ID);
     syndrome_target_sink ^= out[0];
 }
 

@@ -45,10 +45,16 @@ check(const char *name, int cond)
         printf("  FAIL: %s\n", name);
 }
 
-/* Deterministic keypair + tag from a fixed 48-byte seed value. */
+/*
+ * Deterministic keypair + tag from a fixed 48-byte seed and an explicit DEM
+ * prim_id selector (ARGUS_DS_PRIM_ID for the AES family, ARGUS_DS_PRIM_SHAKE
+ * for the SHAKE-XOF family).  The same seed reproduces the same keypair and the
+ * same error e, so two prims sealed at one seed share the syndrome block s and
+ * differ only in the selector byte and the DEM ciphertext.
+ */
 static int
-seal_from_seed(uint8_t seed_byte, uint8_t *pk, uint8_t *sk, uint8_t *tag,
-               const uint8_t *id, size_t id_len)
+seal_from_seed_prim(uint8_t seed_byte, uint8_t *pk, uint8_t *sk, uint8_t *tag,
+                    const uint8_t *id, size_t id_len, uint8_t prim)
 {
     syndrome_drbg rng;
     uint8_t seed[48];
@@ -60,9 +66,18 @@ seal_from_seed(uint8_t seed_byte, uint8_t *pk, uint8_t *sk, uint8_t *tag,
         syndrome_drbg_clear(&rng);
         return -1;
     }
-    ret = syndrome_argus_seal_derand(tag, pk, id, id_len, &rng);
+    ret = syndrome_argus_seal_derand_prim(tag, pk, id, id_len, &rng, prim);
     syndrome_drbg_clear(&rng);
     return ret;
+}
+
+/* Deterministic keypair + tag from a fixed seed value (AES-family default). */
+static int
+seal_from_seed(uint8_t seed_byte, uint8_t *pk, uint8_t *sk, uint8_t *tag,
+               const uint8_t *id, size_t id_len)
+{
+    return seal_from_seed_prim(seed_byte, pk, sk, tag, id, id_len,
+                               (uint8_t)ARGUS_DS_PRIM_ID);
 }
 
 int
@@ -195,6 +210,98 @@ main(void)
     check("EARGS: tag_len mismatch",
           syndrome_argus_open_impl(out, id_len, tag, tag_len - 1, sk) ==
               SYNDROME_ARGUS_EARGS);
+
+    /*
+     * SHAKE-XOF DEM family (prim_id 0x05 @ lambda128 / 0x06 @ lambda192/256):
+     * the seal twin driven with ARGUS_DS_PRIM_SHAKE must round-trip through the
+     * same public opener, which dispatches on the tag's leading selector byte.
+     * This is the base-GF(2) voleith V5 opener's cross-firewall contract (the
+     * XOF folds the AES path's KDF + CTR-OTP into one squeeze: DESIGN.md §6.2).
+     */
+    {
+        uint8_t tag_x[TAG_MAX];
+        uint8_t tag_x2[TAG_MAX];
+        uint8_t pkx[SYNDROME_PK_BYTES];
+        uint8_t skx[SYNDROME_SK_BYTES];
+        uint8_t outx[SYNDROME_ARGUS_KEY_BYTES];
+        const uint8_t shake_prim = (uint8_t)ARGUS_DS_PRIM_SHAKE;
+
+        check("SHAKE seal succeeds",
+              seal_from_seed_prim(0x11, pkx, skx, tag_x, id, id_len,
+                                  shake_prim) == 0);
+        check("SHAKE tag carries the SHAKE prim_id selector",
+              tag_x[0] == shake_prim);
+
+        /* Correctness round-trip, full-width identity. */
+        memset(outx, 0, sizeof(outx));
+        check("SHAKE open returns OK",
+              syndrome_argus_open_impl(outx, id_len, tag_x, tag_len, skx) ==
+                  SYNDROME_ARGUS_OK);
+        check("SHAKE round-trip: opened identity == sealed identity",
+              memcmp(outx, id, id_len) == 0);
+
+        /* Short identity: a prefix of the single SHAKE squeeze (no CTR stage). */
+        {
+            uint8_t tag_s[TAG_MAX];
+            uint8_t out_s[SYNDROME_ARGUS_KEY_BYTES];
+            const size_t short_len = 8;
+            const size_t short_tag = SYNDROME_ARGUS_TAG_BYTES(short_len);
+
+            check("SHAKE short-id seal succeeds",
+                  seal_from_seed_prim(0x12, pk2, sk2, tag_s, id, short_len,
+                                      shake_prim) == 0);
+            memset(out_s, 0, sizeof(out_s));
+            check("SHAKE short-id open returns OK",
+                  syndrome_argus_open_impl(out_s, short_len, tag_s, short_tag,
+                                           sk2) == SYNDROME_ARGUS_OK);
+            check("SHAKE short-id round-trip matches",
+                  memcmp(out_s, id, short_len) == 0);
+        }
+
+        /* Determinism: same seed + prim -> identical SHAKE tag. */
+        check("SHAKE re-seal from same seed succeeds",
+              seal_from_seed_prim(0x11, pk2, sk2, tag_x2, id, id_len,
+                                  shake_prim) == 0);
+        check("SHAKE determinism: tag reproducible from seed",
+              memcmp(tag_x, tag_x2, tag_len) == 0);
+
+        /*
+         * Domain separation: sealing at the SAME seed as the AES tag (0x42)
+         * reuses the same keypair and error e, so the syndrome block s is byte
+         * identical, but the prim selector and the XOF ciphertext differ -- the
+         * DS-IV prim-byte override keeps the two DEM families from colliding at
+         * one (lambda, n0).
+         */
+        check("SHAKE same-seed seal succeeds",
+              seal_from_seed_prim(0x42, pk2, sk2, tag_x2, id, id_len,
+                                  shake_prim) == 0);
+        check("SHAKE same-seed: syndrome block s matches the AES tag",
+              memcmp(tag_x2 + 1, tag + 1, SYNDROME_CT_BYTES) == 0);
+        check("SHAKE same-seed: selector byte differs from AES",
+              tag_x2[0] != tag[0]);
+        check("SHAKE same-seed: ciphertext differs from AES (XOF DEM)",
+              memcmp(tag_x2 + 1 + SYNDROME_CT_BYTES,
+                     tag + 1 + SYNDROME_CT_BYTES, id_len) != 0);
+
+        /*
+         * The XOF OTP carries no integrity either: tampering ct opens cleanly to
+         * a different identity (integrity is the enclosing voleith proof's).
+         */
+        memcpy(tag_bad, tag_x, tag_len);
+        tag_bad[1 + SYNDROME_CT_BYTES] ^= 0x01;
+        memset(outx, 0, sizeof(outx));
+        check("SHAKE tampered ct: open still returns OK (XOF OTP "
+              "unauthenticated)",
+              syndrome_argus_open_impl(outx, id_len, tag_bad, tag_len, skx) ==
+                  SYNDROME_ARGUS_OK);
+        check("SHAKE tampered ct: opened identity differs from sealed",
+              memcmp(outx, id, id_len) != 0);
+
+        /* Wrong opener key: the honest SHAKE tag does not decode under a different sk. */
+        check("SHAKE wrong key: open returns EUNOPENABLE",
+              syndrome_argus_open_impl(outx, id_len, tag_x, tag_len, sk2) ==
+                  SYNDROME_ARGUS_EUNOPENABLE);
+    }
 
     printf("  %d / %d passed\n", pass_count, test_count);
     return (pass_count == test_count) ? 0 : 1;

@@ -70,6 +70,7 @@
 #include <ichor/aesdm.h>
 #include <ichor/gf2x.h>
 #include <ichor/grostl.h>
+#include <ichor/hash.h>
 #include <ichor/util.h>
 
 #include "argus.h"
@@ -136,6 +137,41 @@ static const uint8_t ARGUS_DS_IV[16] = {
     's',
     ARGUS_DS_LAMBDA_BYTE,
     ARGUS_DS_PRIM_ID,
+    ARGUS_DS_N0_BYTE,
+    0x00,
+    0x00,
+    0x01 /* version = 1, u24 big-endian */
+};
+
+/*
+ * SHAKE-XOF DEM primitive (base-GF(2) in-circuit path; contract A5).  The XOF
+ * is both KDF and stream cipher: keystream = SHAKE_lambda(ds_iv || pack(e)),
+ * squeezed identity_len bytes, with NO AES-CTR extension stage (id_max is below
+ * one squeeze rate).  SHAKE128 for lambda-128, SHAKE256 otherwise (SHAKE256
+ * supplies the >= 192-bit strength lambda-192/256 need).  The prim_id selects
+ * this family at open time; its IV is ARGUS_DS_IV with the prim byte (offset
+ * 11) overridden, so a SHAKE tag is domain-separated from the AES-family tag at
+ * the same (lambda, n0).  Must stay byte-exact with voleith's
+ * voleith_rs_opener_shake_* (its ARGUS_DS_IV_PRIM_OFF and prim-id registry).
+ */
+#if SYNDROME_LAMBDA == 128
+#define ARGUS_DS_PRIM_SHAKE 0x05u /* SHAKE128 */
+#else
+#define ARGUS_DS_PRIM_SHAKE 0x06u /* SHAKE256 (lambda 192 and 256) */
+#endif
+static const uint8_t ARGUS_DS_IV_SHAKE[16] = {
+    'T',
+    'A',
+    'L',
+    'O',
+    'S',
+    'A',
+    'r',
+    'g',
+    'u',
+    's',
+    ARGUS_DS_LAMBDA_BYTE,
+    ARGUS_DS_PRIM_SHAKE,
     ARGUS_DS_N0_BYTE,
     0x00,
     0x00,
@@ -318,6 +354,61 @@ argus_otp(uint8_t *pad, size_t pad_len,
 }
 
 /*
+ * Fill pad[0:pad_len] with the SHAKE-XOF one-time-pad keystream: a single
+ * SHAKE_lambda(ARGUS_DS_IV_SHAKE || bitpack(support)) squeeze.  The XOF folds
+ * the gf8 path's separate KDF and OTP into one call; pad_len (== identity_len,
+ * at most id_max, which is below the squeeze rate) is public, and a fresh e per
+ * seal gives a fresh squeeze, so no keystream repeats.  The access pattern
+ * depends only on public shape (t, width), so it is constant-time over the
+ * secret support, exactly like argus_kdf.
+ */
+static void
+argus_xof_shake(uint8_t *pad, size_t pad_len, const uint32_t idx[SYNDROME_T])
+{
+    uint8_t msg[ARGUS_MSG_BYTES];
+    ichor_hash_ctx_t ctx;
+
+    ichor_bitpack_le32(msg, sizeof(msg), idx, SYNDROME_T, ARGUS_IDX_BITS);
+
+#if SYNDROME_LAMBDA == 128
+    ichor_shake128_init(&ctx);
+    ichor_shake128_absorb(&ctx, ARGUS_DS_IV_SHAKE, sizeof(ARGUS_DS_IV_SHAKE));
+    ichor_shake128_absorb(&ctx, msg, sizeof(msg));
+    ichor_shake128_squeeze(&ctx, pad, pad_len);
+#else
+    ichor_shake256_init(&ctx);
+    ichor_shake256_absorb(&ctx, ARGUS_DS_IV_SHAKE, sizeof(ARGUS_DS_IV_SHAKE));
+    ichor_shake256_absorb(&ctx, msg, sizeof(msg));
+    ichor_shake256_squeeze(&ctx, pad, pad_len);
+#endif
+
+    ichor_hash_ctx_clear(&ctx);
+    ichor_secure_zero(msg, sizeof(msg));
+}
+
+/*
+ * Derive the one-time-pad keystream for a given prim_id: the SHAKE XOF for
+ * ARGUS_DS_PRIM_SHAKE, else the AES-family KDF + OTP (the compiled default).
+ * prim is public (the tag's leading selector byte), so the branch leaks nothing
+ * about the secret support; exactly one primitive runs for a given prim, so the
+ * caller's constant-time openable/not-openable property is preserved.
+ */
+static void
+argus_pad_derive(uint8_t prim, uint8_t *pad, size_t pad_len,
+                 const uint32_t idx[SYNDROME_T])
+{
+    if (prim == (uint8_t)ARGUS_DS_PRIM_SHAKE) {
+        argus_xof_shake(pad, pad_len, idx);
+    } else {
+        uint8_t kdf_root[SYNDROME_ARGUS_KEY_BYTES];
+
+        argus_kdf(kdf_root, idx);
+        argus_otp(pad, pad_len, kdf_root);
+        ichor_secure_zero(kdf_root, sizeof(kdf_root));
+    }
+}
+
+/*
  * Scatter a weight-t index list over [0, n) into the n0 dense p-bit blocks,
  * in constant time over the secret support: each block b is filled by the
  * oblivious syndrome_sample_scatter (compare every position against every
@@ -344,15 +435,15 @@ argus_errblocks_from_indices(uint8_t eb[][SYNDROME_BLOCK_BYTES],
 }
 
 int
-syndrome_argus_seal_derand(uint8_t *tag, const uint8_t pk[SYNDROME_PK_BYTES],
-                           const uint8_t *identity, size_t identity_len,
-                           syndrome_drbg *rng)
+syndrome_argus_seal_derand_prim(uint8_t *tag,
+                                const uint8_t pk[SYNDROME_PK_BYTES],
+                                const uint8_t *identity, size_t identity_len,
+                                syndrome_drbg *rng, uint8_t prim)
 {
     uint32_t eidx[SYNDROME_T];
     uint32_t idx[SYNDROME_T];
     uint8_t eb[SYNDROME_N0][SYNDROME_BLOCK_BYTES];
     uint64_t e[SYNDROME_N0][SYNDROME_GF2X_LIMBS];
-    uint8_t kdf_root[SYNDROME_ARGUS_KEY_BYTES];
     uint8_t pad[SYNDROME_ARGUS_ID_MAX_BYTES];
     size_t i;
     uint32_t b;
@@ -361,6 +452,9 @@ syndrome_argus_seal_derand(uint8_t *tag, const uint8_t pk[SYNDROME_PK_BYTES],
     if (tag == NULL || pk == NULL || identity == NULL || rng == NULL)
         return -1;
     if (identity_len == 0 || identity_len > (size_t)SYNDROME_ARGUS_ID_MAX_BYTES)
+        return -1;
+    if (prim != (uint8_t)ARGUS_DS_PRIM_ID &&
+        prim != (uint8_t)ARGUS_DS_PRIM_SHAKE)
         return -1;
 
     /* Fresh weight-t error (D2; mandatory for one-time-pad and anonymity). */
@@ -371,14 +465,13 @@ syndrome_argus_seal_derand(uint8_t *tag, const uint8_t pk[SYNDROME_PK_BYTES],
     for (b = 0; b < (uint32_t)SYNDROME_N0; b++)
         syndrome_gf2x_load(e[b], eb[b]);
 
-    /* tag[0] = prim_id (KDF-hash selector); tag[1:1+CT] = s = M*e^T. */
-    tag[0] = (uint8_t)ARGUS_DS_PRIM_ID;
+    /* tag[0] = prim_id (KDF/DEM selector); tag[1:1+CT] = s = M*e^T. */
+    tag[0] = prim;
     syndrome_pke_encrypt(tag + 1, pk, e);
 
-    /* root = H(support(e)); tag[1+CT:] = identity XOR pad (one-time pad). */
+    /* pad = keystream(support(e)); tag[1+CT:] = identity XOR pad (OTP). */
     extract_indices(idx, eb);
-    argus_kdf(kdf_root, idx);
-    argus_otp(pad, identity_len, kdf_root);
+    argus_pad_derive(prim, pad, identity_len, idx);
     for (i = 0; i < identity_len; i++)
         tag[1 + SYNDROME_CT_BYTES + i] = (uint8_t)(identity[i] ^ pad[i]);
 
@@ -389,9 +482,18 @@ done:
     ichor_secure_zero(idx, sizeof(idx));
     ichor_secure_zero(eb, sizeof(eb));
     ichor_secure_zero(e, sizeof(e));
-    ichor_secure_zero(kdf_root, sizeof(kdf_root));
     ichor_secure_zero(pad, sizeof(pad));
     return ret;
+}
+
+/* The AES-family (compiled-default prim) seal twin; see argus.h. */
+int
+syndrome_argus_seal_derand(uint8_t *tag, const uint8_t pk[SYNDROME_PK_BYTES],
+                           const uint8_t *identity, size_t identity_len,
+                           syndrome_drbg *rng)
+{
+    return syndrome_argus_seal_derand_prim(tag, pk, identity, identity_len, rng,
+                                           (uint8_t)ARGUS_DS_PRIM_ID);
 }
 
 /*
@@ -409,18 +511,17 @@ done:
  */
 static int
 argus_tail(uint8_t *identity_out, size_t identity_len, const uint8_t *dem,
-           const uint8_t eb[][SYNDROME_BLOCK_BYTES], uint32_t vmask)
+           const uint8_t eb[][SYNDROME_BLOCK_BYTES], uint32_t vmask,
+           uint8_t prim)
 {
     uint32_t idx[SYNDROME_T];
-    uint8_t kdf_root[SYNDROME_ARGUS_KEY_BYTES];
     uint8_t pad[SYNDROME_ARGUS_ID_MAX_BYTES];
     uint8_t valid = (uint8_t)vmask;
     size_t i;
     int ret;
 
     extract_indices(idx, eb);
-    argus_kdf(kdf_root, idx);
-    argus_otp(pad, identity_len, kdf_root);
+    argus_pad_derive(prim, pad, identity_len, idx);
     for (i = 0; i < identity_len; i++)
         identity_out[i] = (uint8_t)((dem[i] ^ pad[i]) & valid);
 
@@ -431,7 +532,6 @@ argus_tail(uint8_t *identity_out, size_t identity_len, const uint8_t *dem,
     ret = (int)((uint32_t)SYNDROME_ARGUS_EUNOPENABLE & ((vmask & 1u) - 1u));
 
     ichor_secure_zero(idx, sizeof(idx));
-    ichor_secure_zero(kdf_root, sizeof(kdf_root));
     ichor_secure_zero(pad, sizeof(pad));
     return ret;
 }
@@ -462,17 +562,20 @@ syndrome_argus_open_impl_ex(uint8_t *identity_out, size_t identity_len,
         return SYNDROME_ARGUS_EARGS;
 
     /*
-     * Fail closed on a prim_id this build does not implement.  tag[0] is the
-     * KDF-hash selector; this build opens only its compiled default
-     * (ARGUS_DS_PRIM_ID).  The byte is attacker-known public data, so branching
-     * on it before any H-dependent work leaks nothing about H: same category as
-     * the canonical-s EMALFORMED early return below, and the constant-time tail
-     * (decode + KDF + OTP) stays unconditional.  Future-additive: with a second
-     * hash compiled this becomes a switch(tag[0]) selecting the hash and DS-IV
-     * prim_id, rejecting only ids absent from the registry; the read stays
-     * public and pre-decode.
+     * Select the KDF/DEM primitive from tag[0], failing closed on a prim_id
+     * this build does not implement.  tag[0] is the hash selector: this build
+     * opens its compiled AES-family default (ARGUS_DS_PRIM_ID) or the SHAKE-XOF
+     * DEM (ARGUS_DS_PRIM_SHAKE).  The byte is attacker-known public data, so
+     * branching on it before any H-dependent work leaks nothing about H (same
+     * category as the canonical-s EMALFORMED early return below); for a given
+     * prim exactly one primitive runs, so the constant-time tail (decode + the
+     * selected KDF/DEM) stays unconditional and openable/not-openable stay
+     * indistinguishable.  A prim the signature was not built with cannot
+     * recover a valid identity (the proof fixes the DS IV / prim), so a flipped
+     * prim only self-denies the open; it never mis-attributes.
      */
-    if (tag[0] != (uint8_t)ARGUS_DS_PRIM_ID)
+    if (tag[0] != (uint8_t)ARGUS_DS_PRIM_ID &&
+        tag[0] != (uint8_t)ARGUS_DS_PRIM_SHAKE)
         return SYNDROME_ARGUS_EUNSUPPORTED;
 
     /* tag = prim_id || s || ct; s and dem follow the one-byte selector. */
@@ -518,7 +621,7 @@ syndrome_argus_open_impl_ex(uint8_t *identity_out, size_t identity_len,
      * extract_indices when wt(e') != t is safe -- it writes at most t slots and
      * drops any surplus -- so the unconditional path has no out-of-bounds risk.
      */
-    ret = argus_tail(identity_out, identity_len, dem, eb, vmask);
+    ret = argus_tail(identity_out, identity_len, dem, eb, vmask, tag[0]);
 
     ichor_secure_zero(&qsk, sizeof(qsk));
     ichor_secure_zero(r, sizeof(r));

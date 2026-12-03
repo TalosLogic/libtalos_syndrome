@@ -4,6 +4,32 @@ All notable changes to libtalos_syndrome are recorded here. See
 [`docs/DESIGN.md`](docs/DESIGN.md) for the authoritative design rationale behind
 each item.
 
+## 1.2.0
+
+### Added
+
+- **SHAKE-XOF Argus DEM** (`prim_id` 0x05 = SHAKE128 at λ=128, 0x06 = SHAKE256 at
+  λ=192/256), the designated-opener primitive for the base-GF(2) voleith ring
+  signature. A single `SHAKE_λ(ARGUS_DS_IV_SHAKE ‖ pack(support(e)))` squeeze is
+  both KDF and one-time pad (no separate `K`, no AES-CTR stage: `id_max` is below
+  one squeeze rate), domain-separated from the AES-family tag at the same (λ, n0)
+  by the DS-IV prim byte. `syndrome_argus_open` now dispatches on the public
+  `prim_id` selector, accepting the per-λ AES-family default or the SHAKE prim and
+  fail-closing (`EUNSUPPORTED`) on anything else, before decode and in constant
+  time over the secret support. Strictly additive: the public open signature is
+  unchanged, existing AES-family tags open byte-identically, and the SHAKE IV is
+  domain-separated so no wire collides.
+  [`docs/DESIGN.md` §6.2](docs/DESIGN.md#argus-recipe).
+- Internal seal twin `syndrome_argus_seal_derand_prim` (explicit `prim_id`
+  selector) behind the existing `syndrome_argus_seal_derand`; the SHAKE path and
+  the AES default share it. Test-only (`opener/argus.h`), not public surface.
+- Tests: `test_argus` gains a SHAKE `seal_prim(SHAKE) → open` round-trip
+  (full / short id, determinism, same-seed domain separation vs the AES tag, XOF
+  OTP malleability, wrong-key `EUNOPENABLE`); `test_argus_kat` sweeps the
+  regression digest over the SHAKE prim (pinned per set by
+  `SYNDROME_ARGUS_KAT_GOLDEN_SHAKE`); `test_argus_vectors` emits the
+  SHAKE cross-firewall ciphertext vectors.
+
 ## 1.1.0
 
 ### Added

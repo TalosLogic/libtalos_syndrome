@@ -744,7 +744,9 @@ designated-opener path; it is a *different* construction from the general
 `syndrome_kem_*` KEM of §4.8, which it does not call.)
 
 - **Tag layout.** `tag = prim_id ‖ s ‖ ct`: a one-byte KDF-hash selector
-  `prim_id` (`ARGUS_DS_PRIM_ID`, the per-λ compiled default), then the syndrome
+  `prim_id` (the per-λ AES-family default `ARGUS_DS_PRIM_ID`, or the SHAKE-XOF
+  prim `ARGUS_DS_IV_SHAKE`; from 1.2.0 each build compiles both, see the
+  dispatch bullet below), then the syndrome
   `s` (`SYNDROME_CT_BYTES`, the shared `(M, s)` wire), then the DEM ciphertext
   `ct` (`identity_len` bytes). `tag_len = 1 + SYNDROME_CT_BYTES + identity_len`.
   `prim_id` is public and parsed before decode; an id naming a hash this build
@@ -769,6 +771,19 @@ designated-opener path; it is a *different* construction from the general
   the verifier (the voleith relation is re-evaluated in verification). The
   extension is orthogonal to domain separation, which lives in the extractor IV
   and which `root` (and hence the keystream) inherits.
+- **SHAKE-XOF DEM (base-GF(2) path, prim_id 0x05/0x06).** The base-GF(2) voleith
+  opener proves its DEM in GF(2) bit circuits, where Keccak is the natural fit
+  (§6.1 reverses for the bit stack). There the KDF and the OTP fold into a single
+  XOF: `pad = SHAKE_λ(ARGUS_DS_IV_SHAKE ‖ pack(support(e)))`, squeezed
+  `identity_len` bytes, `ct = identity ⊕ pad`. SHAKE128 at λ=128, SHAKE256 at
+  λ=192/256 (SHAKE256 supplies the ≥ 192-bit strength those levels need). There
+  is **no AES-CTR extension stage**: `SYNDROME_ARGUS_ID_MAX_BYTES` (48 / 96) is
+  below one squeeze rate (168 B SHAKE128, 136 B SHAKE256), so one squeeze always
+  covers the identity. `pack(support(e))` is the same bit-packed, LSB-first,
+  `⌈log₂(n)⌉`-wide encoding as the AES path (next bullet); SHAKE self-pads, so
+  there is no explicit zero-pad-to-block step. Same fresh-`e`-per-seal rule, so
+  no squeeze repeats. This is the byte-exact target voleith's
+  `voleith_rs_opener_shake_*` reproduces in circuit.
 - **KDF input encoding.** `support(e)` is the `t` set positions of `e` over
   `[0, n)`: block 0 in `[0, p)`, block 1 in `p + [0, p)`, **sorted ascending**.
   Each global position is **bit-packed, LSB-first, into exactly `⌈log₂(n)⌉` bits**
@@ -803,23 +818,31 @@ designated-opener path; it is a *different* construction from the general
   yields an independent function. Its 16-byte core is `"TALOS"(5) ‖ "Argus"(5) ‖
   λ-in-bytes(1: 0x10 / 0x18 / 0x20) ‖ primitive-id(1: 0x01=AES-DM, 0x02=Grøstl-256
   for both λ=192 and λ=256, distinguished by the λ-byte;
-  0x03=Hirose, 0x04=Grøstl-512 reserved, not compiled in 1.11.0) ‖
+  0x03=Hirose, 0x04=Grøstl-512 reserved, not compiled as of 1.2.0;
+  0x05=SHAKE128 (λ=128), 0x06=SHAKE256 (λ=192/256), the base-GF(2) SHAKE-XOF
+  DEM compiled from 1.2.0, next bullet but one) ‖
   n0(1, the literal block count) ‖ version(3, big-endian u24)`, which fills the
   AES-DM IV exactly and is
-  zero-padded to 64 B for Grøstl-256. The `λ`-byte also re-encodes Grøstl's
+  zero-padded to 64 B for Grøstl-256. The SHAKE family reuses this exact 16-byte
+  core with the primitive-id byte (offset 11) set to its own `prim_id`
+  (`ARGUS_DS_IV_SHAKE`), so a SHAKE tag is domain-separated from the AES-family
+  tag at the same (λ, n0); it is absorbed directly (SHAKE self-pads, no
+  zero-pad-to-block step). The `λ`-byte also re-encodes Grøstl's
   output length; the `"TALOS"` tag separates this hash from any other project's
   AES-DM/Grøstl use. The IV constants, the pack width, the counter label, and the
   zero-padding are the cross-firewall contract; rotating any of them is a
   parameter-set-version change (§6.1).
-- **Signaled `prim_id`, single compiled prim.** The `primitive-id`
+- **Signaled `prim_id`, dispatch on the public selector.** The `primitive-id`
   byte is also carried at the front of the Argus tag (`tag = prim_id ‖ s ‖ ct`),
   so the tag is self-describing and future hashes are
-  additive with no wire change. Each build compiles and opens only the per-λ
-  default (0x01 at λ128, 0x02 at λ192 and λ256); `syndrome_argus_open` parses
-  `prim_id` and, if it
-  is not the compiled default, returns a fail-closed `SYNDROME_ARGUS_EUNSUPPORTED`
-  early (before decode; `prim_id` is public, so this branch is not a reaction
-  oracle on H). Reserved ids 0x03/0x04 (Hirose / Grøstl-512) become a runtime
+  additive with no wire change. From 1.2.0 each build compiles and opens two
+  prims per set: the per-λ AES-family default (0x01 at λ128, 0x02 at λ192 and
+  λ256) and the SHAKE family (0x05 at λ128, 0x06 at λ192/256).
+  `syndrome_argus_open` parses `prim_id` and dispatches the matching DEM before
+  decode; any other value returns a fail-closed `SYNDROME_ARGUS_EUNSUPPORTED`
+  early (`prim_id` is public, so this branch is not a reaction oracle on H, and
+  exactly one primitive runs per tag, so the dispatch is constant-time over the
+  secret support). Reserved ids 0x03/0x04 (Hirose / Grøstl-512) become a runtime
   dispatch case plus that hash's constant-time and KAT validation in a future
   version; they touch neither the wire nor a shipped set.
 - **Maximum identity length.** `SYNDROME_ARGUS_ID_MAX_BYTES` = 48 (λ=128) /

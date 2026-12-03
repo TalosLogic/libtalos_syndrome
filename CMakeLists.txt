@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(libtalos_syndrome
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Clean-room QC-MDPC Niederreiter post-quantum KEM (ePrint 2025/1043)"
     LANGUAGES C)
 
@@ -347,7 +347,7 @@ option(SYNDROME_ICHOR_ENABLE_FORCE_BACKEND
 # syndrome is ported to a new ichor major.  MIN is 1.1.0: syndrome's gf2x,
 # fixed-weight sampler, and scatter delegate to ichor's <ichor/gf2x.h> /
 # <ichor/sample.h>, added in ichor 1.1.0 (absent from 1.0.0).
-set(SYNDROME_ICHOR_VERSION_MIN 1.1.0)
+set(SYNDROME_ICHOR_VERSION_MIN 1.4.0)
 set(SYNDROME_ICHOR_VERSION_MAX 2.0.0)
 
 # The dudect harness pins ichor to its software fallback at startup, because the

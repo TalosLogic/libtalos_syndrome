@@ -47,6 +47,19 @@ static int syndrome_argus_seal_derand(uint8_t *tag,
                                       size_t identity_len, syndrome_drbg *rng);
 
 /*
+ * syndrome_argus_seal_derand_prim: the seal twin with an explicit prim_id
+ * selector, so the KAT / round-trip harness can drive either DEM family.  prim
+ * must be the compiled AES-family default (ARGUS_DS_PRIM_ID) or the SHAKE-XOF
+ * prim (ARGUS_DS_PRIM_SHAKE); any other value returns -1.  syndrome_argus_seal_derand
+ * is the AES-family wrapper over this (prim = ARGUS_DS_PRIM_ID).
+ */
+static int syndrome_argus_seal_derand_prim(uint8_t *tag,
+                                           const uint8_t pk[SYNDROME_PK_BYTES],
+                                           const uint8_t *identity,
+                                           size_t identity_len,
+                                           syndrome_drbg *rng, uint8_t prim);
+
+/*
  * syndrome_argus_open: opener side (the public surface).  The public entrypoint
  * (talos_syndrome.h) dispatches here through the per-set vtable.  Returns
  * SYNDROME_ARGUS_OK (0) on a successful open, else a negative typed status.
@@ -78,6 +91,7 @@ static int syndrome_argus_open_impl_ex(uint8_t *identity_out,
  */
 static int argus_tail(uint8_t *identity_out, size_t identity_len,
                       const uint8_t *dem,
-                      const uint8_t eb[][SYNDROME_BLOCK_BYTES], uint32_t vmask);
+                      const uint8_t eb[][SYNDROME_BLOCK_BYTES], uint32_t vmask,
+                      uint8_t prim);
 
 #endif /* SYNDROME_ARGUS_H */

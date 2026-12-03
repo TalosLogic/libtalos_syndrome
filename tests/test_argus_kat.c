@@ -80,11 +80,14 @@ print_c_bytes(const uint8_t *p, size_t n)
 }
 
 /*
- * Run the full deterministic sweep, accumulating the regression digest.
- * Returns 1 if every case sealed and round-tripped, else 0.
+ * Run the full deterministic sweep for one DEM prim_id (ARGUS_DS_PRIM_ID or
+ * ARGUS_DS_PRIM_SHAKE), accumulating the regression digest.  The prim selects
+ * the seal's DEM family; the public opener dispatches on the tag's leading
+ * selector byte, so open(seal(id)) == id must hold for either.  Returns 1 if
+ * every case sealed and round-tripped, else 0.
  */
 static int
-run_kat(uint8_t digest[32])
+run_kat_prim(uint8_t digest[32], uint8_t prim)
 {
     syndrome_drbg top;
     ichor_hash_ctx_t acc;
@@ -117,7 +120,8 @@ run_kat(uint8_t digest[32])
 
         if (syndrome_kem_keypair_derand(pk, sk, &rng) != 0)
             rt_ok = 0;
-        if (syndrome_argus_seal_derand(tag, pk, id, id_len, &rng) != 0)
+        if (syndrome_argus_seal_derand_prim(tag, pk, id, id_len, &rng, prim) !=
+            0)
             rt_ok = 0;
 
         memset(out, 0, sizeof(out));
@@ -145,6 +149,13 @@ run_kat(uint8_t digest[32])
     ichor_sha3_256_finalize(&acc, digest);
     syndrome_drbg_clear(&top);
     return rt_ok;
+}
+
+/* AES-family sweep (the compiled default prim_id). */
+static int
+run_kat(uint8_t digest[32])
+{
+    return run_kat_prim(digest, (uint8_t)ARGUS_DS_PRIM_ID);
 }
 
 /*
@@ -205,6 +216,8 @@ main(void)
 {
     uint8_t d1[32];
     uint8_t d2[32];
+    uint8_t dx1[32];
+    uint8_t dx2[32];
 
     printf("argus KAT: deterministic seal/open round-trip + regression digest "
            "(%d cases)\n",
@@ -228,6 +241,35 @@ main(void)
     } else {
         check("regression: digest matches pinned SYNDROME_ARGUS_KAT_GOLDEN",
               memcmp(d1, SYNDROME_ARGUS_KAT_GOLDEN, sizeof(d1)) == 0);
+    }
+
+    /*
+     * The SHAKE-XOF DEM family (prim_id 0x05/0x06) is the base-GF(2) voleith V5
+     * opener's path: sweep it through the same harness.  Round-trip and
+     * determinism hard-assert; the SHAKE digest differs from the AES one (a
+     * different DEM over the same keygen/support) and gates once pinned.
+     */
+    check("SHAKE round-trip: open(seal(id)) == id for every case",
+          run_kat_prim(dx1, (uint8_t)ARGUS_DS_PRIM_SHAKE) == 1);
+    check("SHAKE determinism: identical digest across runs",
+          run_kat_prim(dx2, (uint8_t)ARGUS_DS_PRIM_SHAKE) == 1 &&
+              memcmp(dx1, dx2, sizeof(dx1)) == 0);
+    check("SHAKE digest differs from the AES-family digest",
+          memcmp(dx1, d1, sizeof(dx1)) != 0);
+
+    if (is_all_zero(SYNDROME_ARGUS_KAT_GOLDEN_SHAKE,
+                    sizeof(SYNDROME_ARGUS_KAT_GOLDEN_SHAKE))) {
+        printf("  NOTE: SYNDROME_ARGUS_KAT_GOLDEN_SHAKE is unpinned. After a "
+               "trusted run,\n"
+               "  paste the body below into argus_kat_common.h to arm the "
+               "SHAKE gate:");
+        print_c_bytes(dx1, sizeof(dx1));
+        printf(
+            "  (round-trip and determinism are still hard-checked above.)\n");
+    } else {
+        check("SHAKE regression: digest matches pinned "
+              "SYNDROME_ARGUS_KAT_GOLDEN_SHAKE",
+              memcmp(dx1, SYNDROME_ARGUS_KAT_GOLDEN_SHAKE, sizeof(dx1)) == 0);
     }
 
     printf("  %d / %d passed\n", pass_count, test_count);

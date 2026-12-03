@@ -15,9 +15,12 @@
  *
  * Per set it emits one deterministic ascending support (the voleith witness),
  * the KDF key K = H(support) it derives, and the DEM ciphertext tag_ct for each
- * OTP regime (short / full-width / CTR-extended id length).  voleith must
- * reproduce K and every tag_ct from the same support + id.  Force-includes
- * sets/set_bodies.inc to reach the static seal internals; not a pass/fail gate.
+ * id-length regime -- for both DEM families: the AES-family OTP (short /
+ * full-width / CTR-extended) and the SHAKE-XOF squeeze (CT%d_SHAKE; one squeeze,
+ * no K, no CTR stage).  voleith must reproduce K and every tag_ct from the same
+ * support + id (AES via its KDF/OTP gadget, SHAKE via
+ * voleith_rs_opener_shake_keystream).  Force-includes sets/set_bodies.inc to
+ * reach the static seal internals; not a pass/fail gate.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -112,6 +115,19 @@ main(void)
         snprintf(nm, sizeof(nm), "%sID%zu", pfx, k);
         print_bytes(nm, id, id_len);
         snprintf(nm, sizeof(nm), "%sCT%zu", pfx, k);
+        print_bytes(nm, ct, id_len);
+
+        /*
+         * SHAKE-XOF DEM ciphertext for the same support + id: a single
+         * SHAKE_lambda(ARGUS_DS_IV_SHAKE || pack(support)) squeeze (no separate
+         * K, no CTR stage -- id_max is below one squeeze rate).  voleith must
+         * reproduce this from voleith_rs_opener_shake_keystream over the same
+         * support.  prim_id = 0x05 @ lambda128 / 0x06 @ lambda192/256.
+         */
+        argus_pad_derive((uint8_t)ARGUS_DS_PRIM_SHAKE, pad, id_len, support);
+        for (j = 0; j < id_len; j++)
+            ct[j] = (uint8_t)(id[j] ^ pad[j]);
+        snprintf(nm, sizeof(nm), "%sCT%zu_SHAKE", pfx, k);
         print_bytes(nm, ct, id_len);
         printf("\n");
 

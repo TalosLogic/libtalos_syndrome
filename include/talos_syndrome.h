@@ -341,7 +341,7 @@ int syndrome_argus_open_ex(syndrome_set_id set, uint8_t *identity_out,
  * fixes, doc-only tags) without touching the recipe.
  */
 #define SYNDROME_VERSION_MAJOR 1
-#define SYNDROME_VERSION_MINOR 1
+#define SYNDROME_VERSION_MINOR 2
 #define SYNDROME_VERSION_PATCH 0
 const char *syndrome_version_string(void);
 
